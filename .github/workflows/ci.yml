@@ -1,13 +1,15 @@
 # Spec 002, FR-024 and FR-025: the PC checks on a change under pc/ or shared/, and the Android
-# job (spec 004, T405: the core tests and the debug APK) on a change under android/ or shared/. A change elsewhere (docs/, specs/) runs
-# nothing. Replay mode only: no network calls to providers and no keys.
+# job (spec 004, T405: the core tests and the debug APK) on a change under android/ or shared/.
+# The workflow itself runs on every push and pull request, and the `changes` job decides which of
+# the two jobs run; a job that is skipped counts as passed. (A `paths:` filter on the triggers made a
+# change under docs/ or specs/ run nothing, so the required checks `android` and `changes` of the
+# "Protect main" ruleset never reported and such a pull request waited for ever.)
+# Replay mode only: no network calls to providers and no keys.
 name: CI
 
 on:
   push:
-    paths: ["pc/**", "shared/**", "android/**", ".github/workflows/ci.yml"]
   pull_request:
-    paths: ["pc/**", "shared/**", "android/**", ".github/workflows/ci.yml"]
 
 permissions:
   contents: read
@@ -97,5 +99,12 @@ jobs:
           status=${PIPESTATUS[1]}   # sdkmanager's own exit status; `yes` ends when the pipe closes
           tail -n 3 "$RUNNER_TEMP/licences.log"
           test "$status" -eq 0 && test -s "$ANDROID_HOME/licenses/android-sdk-license"
+      # Resolving the Gradle plugins from the network fails now and then before anything is compiled ("Plugin ... was not found in any of the following sources", after 16 to 40 seconds),
+      # on a different run each time; the same commit passes on the next try. A build that fails because a test or the compiler failed fails the same way three times and the step fails.
       - name: Core tests and debug APK
-        run: ./gradlew --no-daemon :core:test :app:assembleDebug
+        run: |
+          for attempt in 1 2 3; do
+            ./gradlew --no-daemon :core:test :app:assembleDebug && exit 0
+            echo "attempt $attempt failed"; sleep 20
+          done
+          exit 1
