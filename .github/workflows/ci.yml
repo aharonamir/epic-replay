@@ -1,13 +1,15 @@
 # Spec 002, FR-024 and FR-025: the PC checks on a change under pc/ or shared/, and the Android
-# job (spec 004, T405: the core tests and the debug APK) on a change under android/ or shared/. A change elsewhere (docs/, specs/) runs
-# nothing. Replay mode only: no network calls to providers and no keys.
+# job (spec 004, T405: the core tests and the debug APK) on a change under android/ or shared/.
+# The workflow itself runs on every push and pull request, and the `changes` job decides which of
+# the two jobs run; a job that is skipped counts as passed. (A `paths:` filter on the triggers made a
+# change under docs/ or specs/ run nothing, so the required checks `android` and `changes` of the
+# "Protect main" ruleset never reported and such a pull request waited for ever.)
+# Replay mode only: no network calls to providers and no keys.
 name: CI
 
 on:
   push:
-    paths: ["pc/**", "shared/**", "android/**", ".github/workflows/ci.yml"]
   pull_request:
-    paths: ["pc/**", "shared/**", "android/**", ".github/workflows/ci.yml"]
 
 permissions:
   contents: read
