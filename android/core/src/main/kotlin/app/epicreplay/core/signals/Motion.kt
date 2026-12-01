@@ -17,7 +17,9 @@ class Curves(val flow: DoubleArray, val change: DoubleArray, val camera: DoubleA
 object Motion {
     private const val STEP = 8
     private const val BLOCK = 8
-    private const val COARSE_RANGE = 5
+    private const val QUARTER_RANGE = 6
+    private const val SURE = 2.0 // the best fit must be at least twice as good as the average of the places looked at
+    private const val FLAT = 12 // the spread of grey levels below which a block has nothing to follow
 
     /**
      * The four curves of a clip. The change from frame i-1 to i depends on those two frames alone, so the frames are taken in batches and the pairs of a batch are worked out on [threads]
@@ -60,6 +62,31 @@ object Motion {
         return Gray(w, h, out)
     }
 
+    /**
+     * A 3 by 3 median of the vectors, in place: a vector that its neighbours do not agree with (a wrong match: an occlusion, a repeated pattern, noise) is replaced by what they say. The PC's
+     * flow (DIS) is smooth by construction and never has such a vector; without this the biggest few of the 880 vectors were always wrong ones and the measure of "something moved" was mostly
+     * noise (its median was 3 to 20 pixels where the PC's was 0.1 to 3). A thing that really moves spans several of the 8 pixel blocks and keeps its motion.
+     */
+    private fun medianFilter(dx: DoubleArray, dy: DoubleArray, ok: BooleanArray, cols: Int, rows: Int) {
+        val ox = dx.copyOf(); val oy = dy.copyOf()
+        for (r in 0 until rows) for (c in 0 until cols) {
+            val i = r * cols + c
+            if (!ok[i]) continue
+            val xs = ArrayList<Double>(9); val ys = ArrayList<Double>(9)
+            for (rr in Math.max(0, r - 1)..Math.min(rows - 1, r + 1)) for (cc in Math.max(0, c - 1)..Math.min(cols - 1, c + 1)) { val j = rr * cols + cc; if (ok[j]) { xs += ox[j]; ys += oy[j] } }
+            xs.sort(); ys.sort()
+            dx[i] = xs[xs.size / 2]; dy[i] = ys[ys.size / 2]
+        }
+    }
+
+
+    /** Whether the 8x8 block at (x, y) has enough change of grey in it to be followed. */
+    private fun textured(g: Gray, x: Int, y: Int): Boolean {
+        var lo = 255; var hi = 0
+        for (j in 0 until BLOCK) for (i in 0 until BLOCK) { val v = g[x + i, y + j]; if (v < lo) lo = v; if (v > hi) hi = v }
+        return hi - lo >= FLAT
+    }
+
     private fun sad(a: Gray, ax: Int, ay: Int, b: Gray, bx: Int, by: Int, size: Int, best: Int): Int {
         var s = 0
         for (j in 0 until size) {
@@ -84,25 +111,54 @@ object Motion {
         return intArrayOf(bx, by)
     }
 
+    /**
+     * As [match], with how sure the match is: the best sum of differences against the average of all the places looked at. A block that fits everywhere about as well as it fits at its best
+     * (a smooth stretch, a repeating pattern) has no motion that can be told, and says nothing.
+     */
+    private fun matchSure(a: Gray, x: Int, y: Int, b: Gray, size: Int, range: Int): Triple<Int, Int, Boolean> {
+        var bestS = Int.MAX_VALUE; var bx = 0; var by = 0; var sum = 0L; var cnt = 0
+        for (dy in -range..range) for (dx in -range..range) {
+            val tx = x + dx; val ty = y + dy
+            if (tx < 0 || ty < 0 || tx + size > b.width || ty + size > b.height) continue
+            val s = sad(a, x, y, b, tx, ty, size, Int.MAX_VALUE)
+            sum += s; cnt++
+            val better = s < bestS || (s == bestS && (dx * dx + dy * dy < bx * bx + by * by || (dx * dx + dy * dy == bx * bx + by * by && (dy < by || (dy == by && dx < bx)))))
+            if (better) { bestS = s; bx = dx; by = dy }
+        }
+        return Triple(bx, by, cnt > 0 && bestS * SURE <= sum.toDouble() / cnt)
+    }
+
     private fun step(prev: Gray, prevHalf: Gray, cur: Gray, half: Gray): DoubleArray {
         val w = cur.width; val h = cur.height
         val xs = (STEP / 2 until w step STEP).toList(); val ys = (STEP / 2 until h step STEP).toList()
         val n = xs.size * ys.size
         val px = DoubleArray(n); val py = DoubleArray(n); val dx = DoubleArray(n); val dy = DoubleArray(n)
+        val blockOk = BooleanArray(n)
+        val prevQuarter = halve(prevHalf); val quarter = halve(half)
         var k = 0
         for (gy in ys) for (gx in xs) {
-            // coarse: a 4x4 block at half size, centred on the point
+            px[k] = gx.toDouble(); py[k] = gy.toDouble()
+            val x0 = gx - BLOCK / 2; val y0 = gy - BLOCK / 2
+            if (x0 < 0 || y0 < 0 || x0 + BLOCK > w || y0 + BLOCK > h || !textured(prev, x0, y0)) { k++; continue } // a flat block has no motion to find: it says nothing (as a smooth flow field would)
+            // quarter size: a 4x4 block (16 pixels across at full size), +/-QUARTER_RANGE of its own pixels (4 at full size each)
+            val cxq = gx / 4 - 2; val cyq = gy / 4 - 2
+            val qm = if (cxq >= 0 && cyq >= 0 && cxq + 4 <= quarter.width && cyq + 4 <= quarter.height) matchSure(prevQuarter, cxq, cyq, quarter, 4, QUARTER_RANGE) else Triple(0, 0, false)
+            if (!qm.third) { k++; continue } // ambiguous: no motion can be told here
+            val q = intArrayOf(qm.first, qm.second)
+            // half size: 4x4 around the point, one more look each way around what the quarter found
             val cxh = gx / 2 - 2; val cyh = gy / 2 - 2
             val ok = cxh >= 0 && cyh >= 0 && cxh + 4 <= half.width && cyh + 4 <= half.height
-            val c = if (ok) match(prevHalf, cxh, cyh, half, 4, 0, 0, COARSE_RANGE) else intArrayOf(0, 0)
-            val x0 = gx - BLOCK / 2; val y0 = gy - BLOCK / 2
-            val f = if (x0 >= 0 && y0 >= 0 && x0 + BLOCK <= w && y0 + BLOCK <= h) match(prev, x0, y0, cur, BLOCK, 2 * c[0], 2 * c[1], 1) else intArrayOf(0, 0)
-            px[k] = gx.toDouble(); py[k] = gy.toDouble(); dx[k] = f[0].toDouble(); dy[k] = f[1].toDouble(); k++
+            val c = if (ok) match(prevHalf, cxh, cyh, half, 4, 2 * q[0], 2 * q[1], 1) else intArrayOf(2 * q[0], 2 * q[1])
+            val f = match(prev, x0, y0, cur, BLOCK, 2 * c[0], 2 * c[1], 1)
+            dx[k] = f[0].toDouble(); dy[k] = f[1].toDouble(); blockOk[k] = true; k++
         }
-        val m = fitCamera(px, py, dx, dy)
+        medianFilter(dx, dy, blockOk, xs.size, ys.size)
+        val m = fitCamera(px, py, dx, dy, blockOk)
         val resid = DoubleArray(n) { i ->
-            val pdx = m[0] * px[i] - m[1] * py[i] + m[2] - px[i]; val pdy = m[1] * px[i] + m[0] * py[i] + m[3] - py[i]
-            Math.hypot(dx[i] - pdx, dy[i] - pdy)
+            if (!blockOk[i]) 0.0 else {
+                val pdx = m[0] * px[i] - m[1] * py[i] + m[2] - px[i]; val pdy = m[1] * px[i] + m[0] * py[i] + m[3] - py[i]
+                Math.hypot(dx[i] - pdx, dy[i] - pdy)
+            }
         }
         val kTop = Math.max(1, resid.size / 50)
         val flowE = resid.sortedDescending().take(kTop).average()
@@ -139,12 +195,14 @@ object Motion {
     }
 
     /** `[a, b, tx, ty]` of x' = a x - b y + tx, y' = b x + a y + ty from the vectors that agree; the identity if too few do. */
-    private fun fitCamera(px: DoubleArray, py: DoubleArray, dx: DoubleArray, dy: DoubleArray): DoubleArray {
+    private fun fitCamera(px: DoubleArray, py: DoubleArray, dx: DoubleArray, dy: DoubleArray, valid: BooleanArray): DoubleArray {
         val n = px.size
-        var m = doubleArrayOf(1.0, 0.0, Peaks.median(dx), Peaks.median(dy)) // start from the usual move
+        val vi = (0 until n).filter { valid[it] }
+        if (vi.size < 3) return doubleArrayOf(1.0, 0.0, 0.0, 0.0)
+        var m = doubleArrayOf(1.0, 0.0, Peaks.median(vi.map { dx[it] }.toDoubleArray()), Peaks.median(vi.map { dy[it] }.toDoubleArray())) // start from the usual move
         var limit = 1.5
         repeat(4) {
-            val inl = (0 until n).filter { i ->
+            val inl = vi.filter { i ->
                 val pdx = m[0] * px[i] - m[1] * py[i] + m[2] - px[i]; val pdy = m[1] * px[i] + m[0] * py[i] + m[3] - py[i]
                 Math.hypot(dx[i] - pdx, dy[i] - pdy) < limit
             }
