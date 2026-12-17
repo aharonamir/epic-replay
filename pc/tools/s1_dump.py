@@ -33,10 +33,26 @@ def main() -> None:
     if has:
         v0, a0 = s1.stream_start(clip, "v"), s1.stream_start(clip, "a")
         offset = (a0 - v0) if (v0 is not None and a0 is not None) else 0.0
-    (out / "meta.json").write_text(json.dumps({"fps": fps, "offset": offset, "has_sound": has, "frames": len(grays)}))
+    (out / "meta.json").write_text(
+        json.dumps({"fps": fps, "offset": offset, "has_sound": has, "frames": len(grays)})
+    )
     result, curves = s1.scan_signals(clip.name, fps, iter(grays), y, offset, 5, 0.5, True)
-    (out / "py.json").write_text(json.dumps({"result": result, "curves": {k: [float(v) for v in vals] for k, vals in curves.items()}}))
-    print(clip.name, fps, len(grays), "sound" if has else "no sound", "candidates", [c["frame"] for c in result["candidates"]])
+    (out / "py.json").write_text(
+        json.dumps(
+            {
+                "result": result,
+                "curves": {k: [float(v) for v in vals] for k, vals in curves.items()},
+            }
+        )
+    )
+    print(
+        clip.name,
+        fps,
+        len(grays),
+        "sound" if has else "no sound",
+        "candidates",
+        [c["frame"] for c in result["candidates"]],
+    )
 
 
 if __name__ == "__main__":
